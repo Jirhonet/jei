@@ -1008,6 +1008,8 @@ priv struct JhkLiveBox {
     pub last_hud_vh: f32
     /// Vanilla container exclusion kind (`JHK_VANILLA_KIND_*`) recorded on the last HUD pass.
     pub last_hud_vanilla_kind: u8
+    /// Vanilla container rectangle recorded on the last HUD pass (empty when none is open).
+    pub last_hud_vanilla_rect: marrow.Rect
     /// Cached right-hand ingredient overlay panel rectangle (empty when hidden).
     pub last_ov_rect: marrow.Rect
     /// Cached left-hand bookmark panel or collapsed toggle strip rectangle (empty when hidden).
@@ -1226,6 +1228,7 @@ priv fn jhk_fresh_box(gen: u64) -> JhkLiveBox {
         last_hud_vw: 0.0f32
         last_hud_vh: 0.0f32
         last_hud_vanilla_kind: JHK_VANILLA_KIND_NONE
+        last_hud_vanilla_rect: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
         last_ov_rect: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
         last_bm_rect: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
         last_hist_rect: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
@@ -5639,6 +5642,11 @@ priv fn jhk_empty_rect() -> marrow.Rect {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn jhk_rect_eq(a: marrow.Rect, b: marrow.Rect) -> bool {
+    a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+}
+
+@budget(max_heap_allocs: 0)
 priv fn jhk_point_in_rect(r: marrow.Rect, x: f32, y: f32) -> bool {
     r.w > 0.0f32 && r.h > 0.0f32 && x >= r.x && x < (r.x + r.w) && y >= r.y && y < (r.y + r.h)
 }
@@ -5683,8 +5691,23 @@ priv fn jhk_has_center_exclusion(
     false
 }
 
+/// Returns the panel of the open vanilla container screen, or `.None` when Marrow does not report one.
 @budget(max_heap_allocs: 0)
-priv fn jhk_vanilla_container_rect(kind: u8, vw: f32, vh: f32) -> marrow.Rect {
+priv fn jhk_reported_container(kind: u8) -> Option<marrow.Rect> needs { marrow.Ui } {
+    if kind == JHK_VANILLA_KIND_NONE {
+        return .None
+    }
+    let .Some(si) = marrow.Ui.menu_screen_info() else { return .None }
+    if (si.flags & marrow.MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32 || si.image_width <= 0i32 || si.image_height <= 0i32 {
+        return .None
+    }
+    .Some(marrow.rect(si.left_pos.to_f32(), si.top_pos.to_f32(), si.image_width.to_f32(), si.image_height.to_f32()))
+}
+
+/// Returns the padded area of the open vanilla container: the `reported` panel, or else a centered
+/// one of the usual size for `kind`. `Ui.exclusions` already has its recipe book and effect cards.
+@budget(max_heap_allocs: 0)
+priv fn jhk_vanilla_container_rect(kind: u8, reported: Option<marrow.Rect>, vw: f32, vh: f32) -> marrow.Rect {
     if !(vw > 0.0f32) || !(vh > 0.0f32) || kind == JHK_VANILLA_KIND_NONE {
         return jhk_empty_rect()
     }
@@ -5693,13 +5716,16 @@ priv fn jhk_vanilla_container_rect(kind: u8, vw: f32, vh: f32) -> marrow.Rect {
     } else {
         (JHK_VANILLA_INV_W, JHK_VANILLA_INV_H)
     }
-    let raw_x: f32 = std.f32.floor((vw - cw) * 0.5f32)
-    let raw_y: f32 = std.f32.floor((vh - ch) * 0.5f32)
+    let raw: marrow.Rect = if reported is .Some(p) {
+        p
+    } else {
+        marrow.rect(std.f32.floor((vw - cw) * 0.5f32), std.f32.floor((vh - ch) * 0.5f32), cw, ch)
+    }
     let pad: f32 = JHK_VANILLA_EXCL_MARGIN
-    let x0: f32 = jsdk_max_f32(0.0f32, raw_x - pad)
-    let y0: f32 = jsdk_max_f32(0.0f32, raw_y - pad)
-    let x1: f32 = jsdk_min_f32(vw, raw_x + cw + pad)
-    let y1: f32 = jsdk_min_f32(vh, raw_y + ch + pad)
+    let x0: f32 = jsdk_max_f32(0.0f32, raw.x - pad)
+    let y0: f32 = jsdk_max_f32(0.0f32, raw.y - pad)
+    let x1: f32 = jsdk_min_f32(vw, raw.x + raw.w + pad)
+    let y1: f32 = jsdk_min_f32(vh, raw.y + raw.h + pad)
     if x1 <= x0 || y1 <= y0 {
         return jhk_empty_rect()
     }
@@ -5711,6 +5737,7 @@ priv fn jhk_clear_hud_rects(mut box_val: JhkLiveBox) {
     box_val.last_hud_vw = 0.0f32
     box_val.last_hud_vh = 0.0f32
     box_val.last_hud_vanilla_kind = JHK_VANILLA_KIND_NONE
+    box_val.last_hud_vanilla_rect = jhk_empty_rect()
     box_val.last_ov_rect = jhk_empty_rect()
     box_val.last_bm_rect = jhk_empty_rect()
     box_val.last_hist_rect = jhk_empty_rect()
@@ -5840,7 +5867,13 @@ priv fn jhk_point_in_jei_surface(
         return false
     }
     let show_hist: bool = box_val.lookup_history.enabled && box_val.lookup_history.entries.len() > 0u64
-    if box_val.last_hud_vw == vw && box_val.last_hud_vh == vh && box_val.last_hud_vanilla_kind == vanilla_kind {
+    let reported: Option<marrow.Rect> = jhk_reported_container(vanilla_kind)
+    let container_r: marrow.Rect = jhk_vanilla_container_rect(vanilla_kind, reported, vw, vh)
+    if box_val.last_hud_vw == vw
+        && box_val.last_hud_vh == vh
+        && box_val.last_hud_vanilla_kind == vanilla_kind
+        && jhk_rect_eq(box_val.last_hud_vanilla_rect, container_r)
+    {
         if jhk_point_in_rect(box_val.last_ov_rect, mx, my) {
             return true
         }
@@ -5852,7 +5885,7 @@ priv fn jhk_point_in_jei_surface(
         }
         return false
     }
-    // Fallback layout before the first HUD frame at the current viewport size or container kind.
+    // Fallback layout before the first HUD frame at the current viewport size or container panel.
     // Strip JEI's own prior-frame exclusion rects so a resize/first-frame click cannot carve around itself.
     let excl: layout.ExclusionSet = jhk_collect_external_exclusions(
         box_val.last_ov_rect,
@@ -5860,8 +5893,11 @@ priv fn jhk_point_in_jei_surface(
         box_val.last_modal_rect,
         box_val.last_config_rect,
     )
-    let vanilla_r: marrow.Rect = if !jhk_has_center_exclusion(excl, vw, vh, box_val.last_ov_rect, box_val.last_bm_rect) {
-        jhk_vanilla_container_rect(vanilla_kind, vw, vh)
+    // A reported panel is always there. A guessed one gives way to the centered panel of a mod.
+    let vanilla_r: marrow.Rect = if reported.is_some()
+        || !jhk_has_center_exclusion(excl, vw, vh, box_val.last_ov_rect, box_val.last_bm_rect)
+    {
+        container_r
     } else {
         jhk_empty_rect()
     }
@@ -8150,8 +8186,13 @@ priv fn jhk_render_hud_frame(
         kit_vanilla.VanillaTheme.light()
     }
     let excl: layout.ExclusionSet = jhk_collect_exclusions()
-    let vanilla_r: marrow.Rect = if !jhk_has_center_exclusion(excl, vw, vh, box_val.last_ov_rect, box_val.last_bm_rect) {
-        jhk_vanilla_container_rect(vanilla_kind, vw, vh)
+    let reported: Option<marrow.Rect> = jhk_reported_container(vanilla_kind)
+    let container_r: marrow.Rect = jhk_vanilla_container_rect(vanilla_kind, reported, vw, vh)
+    // A reported panel is always there. A guessed one gives way to the centered panel of a mod.
+    let vanilla_r: marrow.Rect = if reported.is_some()
+        || !jhk_has_center_exclusion(excl, vw, vh, box_val.last_ov_rect, box_val.last_bm_rect)
+    {
+        container_r
     } else {
         jhk_empty_rect()
     }
@@ -8245,6 +8286,7 @@ priv fn jhk_render_hud_frame(
     box_val.last_hud_vw = vw
     box_val.last_hud_vh = vh
     box_val.last_hud_vanilla_kind = vanilla_kind
+    box_val.last_hud_vanilla_rect = container_r
     box_val.last_ov_rect = rec_ov_rect
     box_val.last_bm_rect = rec_bm_rect
     box_val.last_hist_rect = jhk_empty_rect()

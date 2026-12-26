@@ -5313,3 +5313,90 @@ test "jei_v2_max_rows_and_columns_size_the_item_list" {
         on_shutdown()
     }
 }
+
+priv fn jvl_t_open_panel(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    flags: u32,
+) {
+    let no_stacks: [marrow.StackHandle; 1] = [marrow.stack_handle_empty()]
+    let no_data: [i32; 0] = []
+    let metas: [marrow.MenuSlotMeta; 1] = [marrow.menu_slot_meta_empty()]
+    marrow.sim_set_menu(sim, content.id_hash_full("minecraft:merchant"), 3i32, 1i32, 0u32, no_stacks, marrow.stack_handle_empty(), no_data)
+    let sinfo: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
+    sinfo.screen_gen = 1u64
+    sinfo.container_id = 3i32
+    sinfo.left_pos = x
+    sinfo.top_pos = y
+    sinfo.image_width = w
+    sinfo.image_height = h
+    sinfo.flags = flags
+    marrow.sim_set_menu_screen_meta(sim, sinfo, metas)
+}
+
+test "jei_v2_panels_keep_off_the_reported_container" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+    let k_planks: u64 = content.CanonicalKey.item("minecraft", "oak_planks").id_hash
+    provide { marrow.SimHost(sim) } {
+        reset_jei_live_state()
+        marrow.Save.cfg_set(JEI_CFG_VCAT_HEX, jvl_t_small_vcat_hex())
+        on_init()
+        jvl_t_enter_world(sim)
+        on_client_tick()
+        assert jhk_inspect_add_recipe_bookmark(k_planks, 9101u32, 0u64)
+        marrow.sim_set_gui_screen(sim, true, 0u32)
+        jvl_t_set_screen_flags(sim, "0", "0", "1", "0", "0", "0")
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 640i32
+            s.viewport_h = 360i32
+        })
+
+        // Inventory: 176 wide, in the middle.
+        jvl_t_open_panel(sim, 232i32, 97i32, 176i32, 166i32, marrow.MENU_SCREEN_FLAG_INVENTORY_SCREEN)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let .Some(inv_r) = jvl_t_find_excl_by_id(sim, "jei.overlay.excl") else { assert false; return }
+        assert inv_r.x >= 412.0f32
+
+        // Trading: 276 wide. A click on it before the next HUD frame is not taken by the old item list.
+        jvl_t_open_panel(sim, 182i32, 97i32, 276i32, 166i32, 0u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.pointer_x = 440.0f32
+            s.pointer_y = 180.0f32
+            s.mouse_buttons = 1u32
+        })
+        marrow.sim_set_event_cancelled(sim, false)
+        on_input()
+        assert !marrow.sim_event_cancelled(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.mouse_buttons = 0u32 })
+        on_input()
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let .Some(trade_r) = jvl_t_find_excl_by_id(sim, "jei.overlay.excl") else { assert false; return }
+        assert trade_r.x >= 462.0f32
+        let .Some(trade_bm) = jvl_t_find_excl_by_id(sim, "jei.bookmark.excl") else { assert false; return }
+        assert trade_bm.x + trade_bm.w <= 178.0f32
+
+        // An open recipe book moves the inventory to the right. Marrow reports the book itself as an exclusion.
+        jvl_t_open_panel(sim, 309i32, 97i32, 176i32, 166i32, marrow.MENU_SCREEN_FLAG_INVENTORY_SCREEN | marrow.MENU_SCREEN_FLAG_RECIPE_BOOK_OPEN)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let .Some(book_r) = jvl_t_find_excl_by_id(sim, "jei.overlay.excl") else { assert false; return }
+        assert book_r.x >= 489.0f32
+
+        // The panel of a mod in the middle does not hide a reported one.
+        jvl_t_open_panel(sim, 182i32, 97i32, 276i32, 166i32, 0u32)
+        jvl_t_clear_frame_all(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.exclusions.push(("mod:other/other.panel.excl", marrow.rect(280.0f32, 140.0f32, 80.0f32, 80.0f32)))
+        })
+        on_hud_2d()
+        let .Some(both_r) = jvl_t_find_excl_by_id(sim, "jei.overlay.excl") else { assert false; return }
+        assert both_r.x >= 462.0f32
+        on_shutdown()
+    }
+}
